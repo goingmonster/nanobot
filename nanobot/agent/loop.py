@@ -257,10 +257,29 @@ class AgentLoop:
         final_content = None
         tools_used: list[str] = []
 
+        def _drain_interruptions() -> str | None:
+            """Drain pending interruptions into a combined user message, or None."""
+            if not interruption_checker:
+                return None
+            pending = interruption_checker.drain_all()
+            if not pending:
+                return None
+            combined = "\n\n---\n\n".join(m.content for m in pending)
+            return (
+                "[The user just sent a new message while you were working. "
+                "Read it and decide: continue current work, switch to the "
+                "new request, or address both.]\n\n" + combined
+            )
+
         while iteration < self.max_iterations:
             iteration += 1
 
             tool_defs = self.tools.get_definitions()
+
+            # Steering: check for interruptions before LLM call
+            if injection := _drain_interruptions():
+                messages.append({"role": "user", "content": injection})
+                logger.info("Steering: injected interruption before LLM call")
 
             # Context hooks: transform before LLM call (opt-in)
             if self._transform_context:
@@ -300,44 +319,26 @@ class AgentLoop:
                     thinking_blocks=response.thinking_blocks,
                 )
 
-                for tc in response.tool_calls:
-                    tools_used.append(tc.name)
-                    args_str = json.dumps(tc.arguments, ensure_ascii=False)
-                    logger.info("Tool call: {}({})", tc.name, args_str[:200])
+                for i, tool_call in enumerate(response.tool_calls):
+                    # Steering: check before each tool — cancel remaining on interruption
+                    if injection := _drain_interruptions():
+                        logger.info("Steering: interruption during tools, cancelling {} remaining", len(response.tool_calls) - i)
+                        for tc in response.tool_calls[i:]:
+                            messages = self.context.add_tool_result(
+                                messages, tc.id, tc.name, "CANCELLED: User interrupted",
+                            )
+                        messages.append({"role": "user", "content": injection})
+                        if on_progress:
+                            await on_progress("New message merged, remaining tools cancelled", tool_hint=True)
+                        break
 
-                # Execute all tool calls concurrently — the LLM batches
-                # independent calls in a single response on purpose.
-                # return_exceptions=True ensures all results are collected
-                # even if one tool is cancelled or raises BaseException.
-                results = await asyncio.gather(*(
-                    self.tools.execute(tc.name, tc.arguments)
-                    for tc in response.tool_calls
-                ), return_exceptions=True)
-
-                for tool_call, result in zip(response.tool_calls, results):
-                    if isinstance(result, BaseException):
-                        result = f"Error: {type(result).__name__}: {result}"
+                    tools_used.append(tool_call.name)
+                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                    logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
                     messages = self.context.add_tool_result(
                         messages, tool_call.id, tool_call.name, result
                     )
-
-                # Steering: check for interruptions after all tool results
-                if interruption_checker:
-                    pending = interruption_checker.drain_all()
-                    if pending:
-                        combined = "\n\n---\n\n".join(m.content for m in pending)
-                        injection = (
-                            "[The user just sent a new message while you were working. "
-                            "Read it and decide: continue current work, switch to the "
-                            "new request, or address both.]\n\n" + combined
-                        )
-                        messages.append({"role": "user", "content": injection})
-                        logger.info("Steering: injected {} interruption(s)", len(pending))
-                        if on_progress:
-                            await on_progress(
-                                "New message merged into current conversation",
-                                tool_hint=True,
-                            )
             else:
                 clean = self._strip_think(response.content)
                 # Don't persist error responses to session history — they can
