@@ -564,6 +564,7 @@ def gateway(
         session_manager=session_manager,
         mcp_servers=config.tools.mcp_servers,
         channels_config=config.channels,
+        cycle_detection=config.agents.defaults.cycle_detection,
     )
 
     # Set cron callback (needs agent)
@@ -769,6 +770,7 @@ def agent(
         restrict_to_workspace=config.tools.restrict_to_workspace,
         mcp_servers=config.tools.mcp_servers,
         channels_config=config.channels,
+        cycle_detection=config.agents.defaults.cycle_detection,
     )
 
     # Shared reference for progress callbacks
