@@ -24,11 +24,13 @@ const VERSION = '0.1.0';
 
 export interface InboundMessage {
   id: string;
-  sender: string;
+  sender: string;      // Chat JID (group JID for groups, user JID for DMs)
   pn: string;
+  participant?: string; // For group messages: the individual sender's JID
   content: string;
   timestamp: number;
   isGroup: boolean;
+  wasMentioned?: boolean;
   media?: string[];
 }
 
@@ -146,13 +148,26 @@ export class WhatsAppClient {
 
         const isGroup = msg.key.remoteJid?.endsWith('@g.us') || false;
 
+        // Determine if the bot was @mentioned.
+        // mentionedJid is an array of JIDs present in the message's contextInfo.
+        // The bot's own JID may have a device suffix (e.g. "1234:5@s.whatsapp.net") — strip it.
+        const botJid = this.sock?.user?.id || '';
+        const botJidBase = botJid.replace(/:\d+@/, '@'); // "1234:5@s.whatsapp.net" → "1234@s.whatsapp.net"
+        const mentionedJids: string[] =
+          unwrapped?.extendedTextMessage?.contextInfo?.mentionedJid ?? [];
+        const wasMentioned = mentionedJids.some(
+          (jid) => jid === botJid || jid === botJidBase
+        );
+
         this.options.onMessage({
           id: msg.key.id || '',
           sender: msg.key.remoteJid || '',
           pn: msg.key.remoteJidAlt || '',
+          ...(isGroup && msg.key.participant ? { participant: msg.key.participant } : {}),
           content: finalContent,
           timestamp: msg.messageTimestamp as number,
           isGroup,
+          wasMentioned,
           ...(mediaPaths.length > 0 ? { media: mediaPaths } : {}),
         });
       }
